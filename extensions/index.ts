@@ -1,7 +1,9 @@
 import type {
 	ExtensionAPI,
 	ExtensionContext,
+	Theme,
 } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
 	advanceAfterRun,
@@ -13,12 +15,30 @@ import {
 } from "./schedule.js";
 
 const ENTRY_TYPE = "session-reminders-state";
+// A fired reminder: a custom message, so it reaches the model and renders as a reminder card.
+const FIRED_TYPE = "session-reminder";
+// The /reminders list: a custom entry, shown in the transcript but kept out of the model's context.
+const LIST_TYPE = "session-reminders-list";
 const MAX_TIMEOUT_MS = 2_147_000_000;
+const RETRY_MS = 30_000;
+const WIDGET_ROWS = 3;
 
 type ReminderSnapshot = {
 	version: 1;
 	reminders: Reminder[];
 };
+
+type FiredDetails = {
+	id: string;
+	run: number;
+	kind: Reminder["kind"];
+	intervalMs?: number;
+	endAt?: number;
+	nextRunAt?: number;
+	firedAt: number;
+};
+
+type ListData = { listedAt: number; reminders: Reminder[] };
 
 function createId(existingIds: Set<string>): string {
 	let candidate: string;
@@ -40,13 +60,44 @@ function latestSnapshot(ctx: ExtensionContext): Reminder[] {
 	return reminders;
 }
 
+/** Local clock time, with the date when it is not today: "14:32" or "13 Dec 09:00". */
+export function clock(ms: number, nowMs = Date.now()): string {
+	const at = new Date(ms);
+	const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+	if (at.toDateString() === new Date(nowMs).toDateString()) return time;
+	return `${at.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+}
+
+/** Compact interval for cadences: 30s, 10m, 1h, 1.5h, 2d. */
+export function shortDuration(ms: number): string {
+	const units: [number, string][] = [[86_400_000, "d"], [3_600_000, "h"], [60_000, "m"], [1_000, "s"]];
+	for (const [size, unit] of units) {
+		if (ms >= size) return `${Number((ms / size).toFixed(1))}${unit}`;
+	}
+	return `${Math.round(ms / 1_000)}s`;
+}
+
+/** "once" / "every 30m" / "every 30m until 18:00" — how a reminder repeats. */
+export function cadence(reminder: Pick<Reminder, "kind" | "intervalMs" | "endAt">, nowMs = Date.now()): string {
+	if (reminder.kind === "once") return "once";
+	const every = `every ${shortDuration(reminder.intervalMs ?? 60_000)}`;
+	return reminder.endAt ? `${every} until ${clock(reminder.endAt, nowMs)}` : every;
+}
+
+/** Plain-text line used for the model-facing tool output and tests. */
 function describeReminder(reminder: Reminder, nowMs: number): string {
-	const ending = reminder.endAt
-		? ` · ends in ${formatDuration(reminder.endAt - nowMs)}`
-		: reminder.kind === "interval"
-			? " · no end"
-			: "";
-	return `- ${reminder.id} · ${reminder.kind} · next in ${formatDuration(reminder.nextRunAt - nowMs)}${ending} · runs ${reminder.runCount}\n  ${reminder.prompt}`;
+	return `- ${reminder.id} · ${cadence(reminder, nowMs)} · next ${clock(reminder.nextRunAt, nowMs)} (in ${formatDuration(reminder.nextRunAt - nowMs)}) · runs ${reminder.runCount}\n  ${reminder.prompt}`;
+}
+
+/** One themed row per reminder: time left, prompt, cadence. */
+function reminderRow(theme: Theme, reminder: Reminder, nowMs: number, live: boolean): string {
+	const when = live
+		? theme.fg("accent", formatDuration(reminder.nextRunAt - nowMs).padStart(7))
+		: theme.fg("accent", clock(reminder.nextRunAt, nowMs).padStart(7));
+	const meta = [reminder.id, cadence(reminder, nowMs), reminder.runCount ? `${reminder.runCount} run${reminder.runCount === 1 ? "" : "s"}` : ""]
+		.filter(Boolean)
+		.join(" · ");
+	return `${when}  ${theme.fg("text", reminder.prompt)}  ${theme.fg("dim", meta)}`;
 }
 
 export default function sessionReminders(pi: ExtensionAPI) {
@@ -54,6 +105,8 @@ export default function sessionReminders(pi: ExtensionAPI) {
 	let currentCtx: ExtensionContext | undefined;
 	const timers = new Map<string, NodeJS.Timeout>();
 	let uiTicker: NodeJS.Timeout | undefined;
+
+	const active = () => reminders.filter((reminder) => reminder.active);
 
 	function persist() {
 		pi.appendEntry(ENTRY_TYPE, {
@@ -63,32 +116,24 @@ export default function sessionReminders(pi: ExtensionAPI) {
 	}
 
 	function updateUi(ctx = currentCtx) {
-		if (!ctx) return;
-		const active = reminders.filter((reminder) => reminder.active);
-		if (active.length === 0) {
-			ctx.ui.setStatus("session-reminders", "");
-			ctx.ui.setWidget("session-reminders", []);
+		if (!ctx?.hasUI) return;
+		const list = active().sort((a, b) => a.nextRunAt - b.nextRunAt);
+		if (list.length === 0) {
+			ctx.ui.setStatus("session-reminders", undefined);
+			ctx.ui.setWidget("session-reminders", undefined);
 			return;
 		}
 
-		const currentTime = Date.now();
-		const next = active.reduce((first, candidate) =>
-			first.nextRunAt < candidate.nextRunAt ? first : candidate,
-		);
-		const remaining = formatDuration(next.nextRunAt - currentTime);
+		const theme = ctx.ui.theme;
+		const nowMs = Date.now();
 		ctx.ui.setStatus(
 			"session-reminders",
-			`⏱ ${active.length} reminder${active.length === 1 ? "" : "s"} · next ${remaining}`,
+			theme.fg("accent", "⏱ ") +
+				theme.fg("muted", `${list.length} · next ${formatDuration(list[0].nextRunAt - nowMs)}`),
 		);
-		ctx.ui.setWidget(
-			"session-reminders",
-			active
-				.slice(0, 5)
-				.map(
-					(reminder) =>
-						`⏱ ${reminder.id} in ${formatDuration(reminder.nextRunAt - currentTime)}: ${reminder.prompt.slice(0, 90)}`,
-				),
-		);
+		const rows = list.slice(0, WIDGET_ROWS).map((reminder) => reminderRow(theme, reminder, nowMs, true));
+		if (list.length > WIDGET_ROWS) rows.push(theme.fg("dim", `         +${list.length - WIDGET_ROWS} more · /reminders`));
+		ctx.ui.setWidget("session-reminders", [theme.fg("dim", "⏱ reminders"), ...rows]);
 	}
 
 	function clearTimers() {
@@ -99,79 +144,85 @@ export default function sessionReminders(pi: ExtensionAPI) {
 	}
 
 	function scheduleOne(reminder: Reminder) {
+		const existing = timers.get(reminder.id);
+		if (existing) clearTimeout(existing);
 		const delay = Math.max(0, reminder.nextRunAt - Date.now());
 		const timer = setTimeout(() => {
 			timers.delete(reminder.id);
 			if (reminder.nextRunAt > Date.now()) scheduleOne(reminder);
-			else fire(reminder.id);
+			else void fire(reminder.id);
 		}, Math.min(delay, MAX_TIMEOUT_MS));
 		timers.set(reminder.id, timer);
 	}
 
 	function scheduleAll() {
 		clearTimers();
-		for (const reminder of reminders.filter((item) => item.active)) {
-			scheduleOne(reminder);
-		}
+		for (const reminder of active()) scheduleOne(reminder);
 		if (reminders.some((reminder) => reminder.active)) {
 			uiTicker = setInterval(() => updateUi(), 1_000);
 		}
 		updateUi();
 	}
 
-	function deactivate(reminder: Reminder) {
-		reminder.active = false;
+	function retryLater(reminder: Reminder, firedAt: number) {
+		reminder.nextRunAt = firedAt + RETRY_MS;
+		if (reminder.endAt !== undefined && reminder.nextRunAt > reminder.endAt) {
+			reminder.active = false;
+		} else {
+			scheduleOne(reminder);
+		}
 		persist();
 		updateUi();
 	}
 
-	function fire(reminderId: string) {
-		const index = reminders.findIndex(
-			(reminder) => reminder.id === reminderId && reminder.active,
-		);
+	async function fire(reminderId: string) {
+		const index = reminders.findIndex((reminder) => reminder.id === reminderId && reminder.active);
 		if (index < 0) return;
 
 		const reminder = reminders[index];
 		const firedAt = Date.now();
-		if (
-			reminder.endAt !== undefined &&
-			reminder.nextRunAt > reminder.endAt
-		) {
-			deactivate(reminder);
-			return;
-		}
-
-		try {
-			pi.sendUserMessage(
-				`[session-reminder ${reminder.id}, run ${reminder.runCount + 1}]\n${reminder.prompt}`,
-				{ deliverAs: "followUp" },
-			);
-		} catch {
-			reminder.nextRunAt = firedAt + 30_000;
-			if (
-				reminder.endAt !== undefined &&
-				reminder.nextRunAt > reminder.endAt
-			) {
-				deactivate(reminder);
-				return;
-			}
+		if (reminder.endAt !== undefined && reminder.nextRunAt > reminder.endAt) {
+			reminder.active = false;
 			persist();
-			scheduleOne(reminder);
 			updateUi();
 			return;
 		}
 
-		reminders[index] = advanceAfterRun(reminder, firedAt);
-		if (reminders[index].active) scheduleOne(reminders[index]);
+		const next = advanceAfterRun(reminder, firedAt);
+		const details: FiredDetails = {
+			id: reminder.id,
+			run: next.runCount,
+			kind: reminder.kind,
+			intervalMs: reminder.intervalMs,
+			endAt: reminder.endAt,
+			nextRunAt: next.active ? next.nextRunAt : undefined,
+			firedAt,
+		};
+		try {
+			// followUp waits until the agent is done with its current work; triggerTurn starts a turn when it is idle.
+			await pi.sendMessage(
+				{
+					customType: FIRED_TYPE,
+					display: true,
+					content: `[session-reminder ${reminder.id}, run ${next.runCount}]\n${reminder.prompt}`,
+					details,
+				},
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+		} catch {
+			retryLater(reminder, firedAt);
+			return;
+		}
+
+		reminders[index] = next;
+		if (next.active) scheduleOne(next);
 		persist();
 		updateUi();
 	}
 
 	function createReminder(
 		expression: string,
-	):
-		| { reminder: Reminder; error?: never }
-		| { reminder?: never; error: string } {
+	): { reminder: Reminder; error?: never } | { reminder?: never; error: string } {
 		const parsed = parseSchedule(expression);
 		if (parsed.error !== undefined) return { error: parsed.error };
 		const reminder: Reminder = {
@@ -187,6 +238,7 @@ export default function sessionReminders(pi: ExtensionAPI) {
 	function cancelReminder(target: string): number {
 		let count = 0;
 		for (const reminder of reminders) {
+			if (!reminder.active) continue;
 			if (target !== "all" && reminder.id !== target) continue;
 			reminder.active = false;
 			const timer = timers.get(reminder.id);
@@ -194,16 +246,51 @@ export default function sessionReminders(pi: ExtensionAPI) {
 			timers.delete(reminder.id);
 			count += 1;
 		}
-		persist();
+		if (count) persist();
 		scheduleAll();
 		return count;
 	}
 
+	function scheduledText(reminder: Reminder): string {
+		return `Reminder ${reminder.id} scheduled: ${cadence(reminder)}, next ${clock(reminder.nextRunAt)} (in ${formatDuration(reminder.nextRunAt - Date.now())})`;
+	}
+
+	// ---------- rendering ----------
+
+	pi.registerMessageRenderer<FiredDetails>(FIRED_TYPE, (message, { expanded, outputPad }, theme) => {
+		const details = message.details;
+		const prompt = typeof message.content === "string" ? message.content.replace(/^\[session-reminder [^\]]*\]\n/, "") : "";
+		const head = [
+			theme.fg("accent", theme.bold("⏱ Reminder")),
+			details ? theme.fg("dim", `${details.id} · run ${details.run}${details.kind === "interval" ? ` · ${cadence(details)}` : ""}`) : "",
+		].filter(Boolean).join("  ");
+		let text = `${head}\n${theme.fg("customMessageText", prompt)}`;
+		if (details?.nextRunAt) text += `\n${theme.fg("dim", `next ${clock(details.nextRunAt)}`)}`;
+		else if (details?.kind === "interval") text += `\n${theme.fg("dim", "last run")}`;
+		if (expanded && details) text += `\n${theme.fg("dim", `fired ${new Date(details.firedAt).toLocaleString()}`)}`;
+		const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+		box.addChild(new Text(text, 0, 0));
+		return box;
+	});
+
+	pi.registerEntryRenderer<ListData>(LIST_TYPE, (entry, _options, theme) => {
+		const data = entry.data;
+		const list = data?.reminders ?? [];
+		const lines = [theme.fg("accent", theme.bold("⏱ Reminders")) + theme.fg("dim", `  ${list.length} active · as of ${clock(data?.listedAt ?? Date.now())}`)];
+		for (const reminder of list) lines.push(reminderRow(theme, reminder, data?.listedAt ?? Date.now(), false));
+		if (!list.length) lines.push(theme.fg("dim", "No active reminders"));
+		const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
+		box.addChild(new Text(lines.join("\n"), 0, 0));
+		return box;
+	});
+
+	// ---------- lifecycle ----------
+
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
-		const currentTime = Date.now();
+		const nowMs = Date.now();
 		reminders = latestSnapshot(ctx)
-			.map((reminder) => prepareForResume(reminder, currentTime))
+			.map((reminder) => prepareForResume(reminder, nowMs))
 			.filter((reminder) => reminder.active);
 		scheduleAll();
 	});
@@ -213,9 +300,16 @@ export default function sessionReminders(pi: ExtensionAPI) {
 		currentCtx = undefined;
 	});
 
+	// ---------- commands ----------
+
 	pi.registerCommand("remind", {
-		description:
-			"Session reminder: +10m, every 30m, every 30m for 6h, or every 30m until 18:00",
+		description: "Session reminder: +10m, every 30m, every 30m for 6h, or every 30m until 18:00",
+		getArgumentCompletions: (prefix) => {
+			if (prefix.includes(" ")) return null;
+			const items = ["+10m", "+1h", "every 30m", "every 30m for 4h", "every 1h until 18:00"].map((value) => ({ value: `${value} `, label: value }));
+			const matches = items.filter((item) => item.value.startsWith(prefix));
+			return matches.length ? matches : null;
+		},
 		handler: async (args, ctx) => {
 			currentCtx = ctx;
 			const result = createReminder(args);
@@ -223,10 +317,7 @@ export default function sessionReminders(pi: ExtensionAPI) {
 				ctx.ui.notify(result.error ?? usage(), "warning");
 				return;
 			}
-			ctx.ui.notify(
-				`Reminder ${result.reminder.id} scheduled: next in ${formatDuration(result.reminder.nextRunAt - Date.now())}`,
-				"info",
-			);
+			ctx.ui.notify(scheduledText(result.reminder), "info");
 		},
 	});
 
@@ -234,24 +325,24 @@ export default function sessionReminders(pi: ExtensionAPI) {
 		description: "List active session reminders",
 		handler: async (_args, ctx) => {
 			currentCtx = ctx;
-			const active = reminders.filter((reminder) => reminder.active);
-			if (active.length === 0) {
+			const list = active().sort((a, b) => a.nextRunAt - b.nextRunAt);
+			if (list.length === 0) {
 				ctx.ui.notify("No active reminders", "info");
 				return;
 			}
-			const currentTime = Date.now();
-			pi.sendMessage({
-				customType: "session-reminders-list",
-				display: true,
-				content: active
-					.map((reminder) => describeReminder(reminder, currentTime))
-					.join("\n"),
-			});
+			pi.appendEntry(LIST_TYPE, { listedAt: Date.now(), reminders: list } satisfies ListData);
 		},
 	});
 
 	pi.registerCommand("remind-cancel", {
 		description: "Cancel a reminder by id, or all reminders",
+		getArgumentCompletions: (prefix) => {
+			const items = [
+				...active().map((reminder) => ({ value: reminder.id, label: reminder.id, description: reminder.prompt.slice(0, 60) })),
+				{ value: "all", label: "all", description: "Cancel every reminder" },
+			].filter((item) => item.value.startsWith(prefix.trim()));
+			return items.length ? items : null;
+		},
 		handler: async (args, ctx) => {
 			currentCtx = ctx;
 			const target = args.trim();
@@ -260,12 +351,11 @@ export default function sessionReminders(pi: ExtensionAPI) {
 				return;
 			}
 			const count = cancelReminder(target);
-			ctx.ui.notify(
-				count ? `Cancelled ${count} reminder(s)` : `No reminder matched ${target}`,
-				count ? "info" : "warning",
-			);
+			ctx.ui.notify(count ? `Cancelled ${count} reminder${count === 1 ? "" : "s"}` : `No active reminder matched ${target}`, count ? "info" : "warning");
 		},
 	});
+
+	// ---------- tools ----------
 
 	pi.registerTool({
 		name: "session_reminder_create",
@@ -278,8 +368,7 @@ export default function sessionReminders(pi: ExtensionAPI) {
 					"Schedule plus prompt: '+10m Check CI', 'every 30m Check chats', 'every 30m for 4h Check chats', or 'every 30m until 18:00 Check chats'",
 			}),
 		}),
-		promptSnippet:
-			"Create session-bound one-shot or recurring reminders, optionally with an end time",
+		promptSnippet: "Create session-bound one-shot or recurring reminders, optionally with an end time",
 		promptGuidelines: [
 			"Use session_reminder_create when the user asks for a reminder, timer, recurring scan, or scheduled follow-up.",
 		],
@@ -289,18 +378,29 @@ export default function sessionReminders(pi: ExtensionAPI) {
 			if (result.error || !result.reminder) {
 				return {
 					content: [{ type: "text", text: result.error ?? usage() }],
-					details: { ok: false, error: result.error },
+					details: { ok: false, error: result.error ?? usage() },
+					isError: true,
 				};
 			}
 			return {
-				content: [
-					{
-						type: "text",
-						text: `Reminder ${result.reminder.id} scheduled; next run in ${formatDuration(result.reminder.nextRunAt - Date.now())}.`,
-					},
-				],
+				content: [{ type: "text", text: `${scheduledText(result.reminder)}.` }],
 				details: { ok: true, reminder: result.reminder },
 			};
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("remind ")) + theme.fg("muted", args.schedule ?? ""), 0, 0);
+		},
+		renderResult(result, _options, theme) {
+			const details = result.details as { ok: boolean; error?: string; reminder?: Reminder } | undefined;
+			if (!details?.ok || !details.reminder) return new Text(theme.fg("error", details?.error ?? "Could not schedule"), 0, 0);
+			const reminder = details.reminder;
+			return new Text(
+				theme.fg("success", "✓ ") +
+					theme.fg("text", `${reminder.id} · ${cadence(reminder)}`) +
+					theme.fg("dim", ` · next ${clock(reminder.nextRunAt)}`),
+				0,
+				0,
+			);
 		},
 	});
 
@@ -312,23 +412,32 @@ export default function sessionReminders(pi: ExtensionAPI) {
 		promptSnippet: "List active session-bound reminders",
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			currentCtx = ctx;
-			const active = reminders.filter((reminder) => reminder.active);
-			const currentTime = Date.now();
+			const list = active().sort((a, b) => a.nextRunAt - b.nextRunAt);
+			const nowMs = Date.now();
 			return {
 				content: [
 					{
 						type: "text",
-						text: active.length
-							? active
-									.map((reminder) =>
-										describeReminder(reminder, currentTime),
-									)
-									.join("\n")
-							: "No active reminders",
+						text: list.length ? list.map((reminder) => describeReminder(reminder, nowMs)).join("\n") : "No active reminders",
 					},
 				],
-				details: { reminders: active },
+				details: { reminders: list, listedAt: nowMs },
 			};
+		},
+		renderCall(_args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("reminders")), 0, 0);
+		},
+		renderResult(result, { expanded }, theme, context) {
+			const details = result.details as { reminders?: Reminder[]; listedAt?: number } | undefined;
+			const list = details?.reminders ?? [];
+			if (!list.length) return new Text(theme.fg("dim", "No active reminders"), 0, 0);
+			const at = details?.listedAt ?? Date.now();
+			const shown = expanded ? list : list.slice(0, WIDGET_ROWS);
+			const lines = shown.map((reminder) => reminderRow(theme, reminder, at, false));
+			if (!expanded && list.length > shown.length) {
+				lines.push(theme.fg("dim", `+${list.length - shown.length} more (${context.keyHint("app.tools.expand", "to expand")})`));
+			}
+			return new Text(lines.join("\n"), 0, 0);
 		},
 	});
 
@@ -347,13 +456,20 @@ export default function sessionReminders(pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: count
-							? `Cancelled ${count} reminder(s).`
-							: `No reminder matched ${params.id}.`,
+						text: count ? `Cancelled ${count} reminder(s).` : `No active reminder matched ${params.id}.`,
 					},
 				],
-				details: { cancelled: count },
+				details: { cancelled: count, id: params.id },
 			};
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("cancel reminder ")) + theme.fg("muted", args.id ?? ""), 0, 0);
+		},
+		renderResult(result, _options, theme) {
+			const details = result.details as { cancelled?: number; id?: string } | undefined;
+			return details?.cancelled
+				? new Text(theme.fg("success", `✓ cancelled ${details.cancelled}`), 0, 0)
+				: new Text(theme.fg("warning", `No active reminder matched ${details?.id ?? ""}`), 0, 0);
 		},
 	});
 }
