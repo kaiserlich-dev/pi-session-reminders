@@ -15,8 +15,6 @@ import {
 } from "./schedule.js";
 
 const ENTRY_TYPE = "session-reminders-state";
-// A fired reminder: a custom message, so it reaches the model and renders as a reminder card.
-const FIRED_TYPE = "session-reminder";
 // The /reminders list: a custom entry, shown in the transcript but kept out of the model's context.
 const LIST_TYPE = "session-reminders-list";
 const MAX_TIMEOUT_MS = 2_147_000_000;
@@ -26,16 +24,6 @@ const WIDGET_ROWS = 3;
 type ReminderSnapshot = {
 	version: 1;
 	reminders: Reminder[];
-};
-
-type FiredDetails = {
-	id: string;
-	run: number;
-	kind: Reminder["kind"];
-	intervalMs?: number;
-	endAt?: number;
-	nextRunAt?: number;
-	firedAt: number;
 };
 
 type ListData = { listedAt: number; reminders: Reminder[] };
@@ -189,26 +177,13 @@ export default function sessionReminders(pi: ExtensionAPI) {
 		}
 
 		const next = advanceAfterRun(reminder, firedAt);
-		const details: FiredDetails = {
-			id: reminder.id,
-			run: next.runCount,
-			kind: reminder.kind,
-			intervalMs: reminder.intervalMs,
-			endAt: reminder.endAt,
-			nextRunAt: next.active ? next.nextRunAt : undefined,
-			firedAt,
-		};
 		try {
-			// followUp waits until the agent is done with its current work; triggerTurn starts a turn when it is idle.
-			await pi.sendMessage(
-				{
-					customType: FIRED_TYPE,
-					display: true,
-					content: `[session-reminder ${reminder.id}, run ${next.runCount}]\n${reminder.prompt}`,
-					details,
-				},
-				{ deliverAs: "followUp", triggerTurn: true },
-			);
+			// A plain user message, not a custom one: provider bridges such as pi-claude-code rebuild requests from
+			// user messages, and an extra custom message there broke Anthropic's cache-breakpoint limit.
+			// followUp waits until the agent is done with its current work; when idle the message starts a turn.
+			await pi.sendUserMessage(`[session-reminder ${reminder.id}, run ${next.runCount}]\n${reminder.prompt}`, {
+				deliverAs: "followUp",
+			});
 		} catch {
 			retryLater(reminder, firedAt);
 			return;
@@ -256,22 +231,6 @@ export default function sessionReminders(pi: ExtensionAPI) {
 	}
 
 	// ---------- rendering ----------
-
-	pi.registerMessageRenderer<FiredDetails>(FIRED_TYPE, (message, { expanded, outputPad }, theme) => {
-		const details = message.details;
-		const prompt = typeof message.content === "string" ? message.content.replace(/^\[session-reminder [^\]]*\]\n/, "") : "";
-		const head = [
-			theme.fg("accent", theme.bold("⏱ Reminder")),
-			details ? theme.fg("dim", `${details.id} · run ${details.run}${details.kind === "interval" ? ` · ${cadence(details)}` : ""}`) : "",
-		].filter(Boolean).join("  ");
-		let text = `${head}\n${theme.fg("customMessageText", prompt)}`;
-		if (details?.nextRunAt) text += `\n${theme.fg("dim", `next ${clock(details.nextRunAt)}`)}`;
-		else if (details?.kind === "interval") text += `\n${theme.fg("dim", "last run")}`;
-		if (expanded && details) text += `\n${theme.fg("dim", `fired ${new Date(details.firedAt).toLocaleString()}`)}`;
-		const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
-		box.addChild(new Text(text, 0, 0));
-		return box;
-	});
 
 	pi.registerEntryRenderer<ListData>(LIST_TYPE, (entry, _options, theme) => {
 		const data = entry.data;

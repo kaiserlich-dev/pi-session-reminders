@@ -77,7 +77,7 @@ test("registers tools and supports create, list, and cancel", async (t) => {
 		.execute("list", {}, undefined, undefined, ctx);
 	assert.equal(listed.details.reminders.length, 1);
 	assert.match(listed.content[0].text, /every 1h until/);
-	assert.deepEqual([...renderers.keys()].sort(), ["session-reminder", "session-reminders-list"]);
+	assert.deepEqual([...renderers.keys()].sort(), ["session-reminders-list"]);
 
 	const cancelled = await tools
 		.get("session_reminder_cancel")
@@ -92,7 +92,7 @@ test("registers tools and supports create, list, and cancel", async (t) => {
 	await handlers.get("session_shutdown")?.({}, ctx);
 });
 
-test("a due reminder is delivered as a follow-up custom message that starts a turn", async (t) => {
+test("a due reminder is delivered as a follow-up user message", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.parse("2026-12-12T10:00:00Z") });
 	const entries: any[] = [];
 	const sent: any[] = [];
@@ -105,8 +105,11 @@ test("a due reminder is delivered as a follow-up custom message that starts a tu
 		registerMessageRenderer() {},
 		registerEntryRenderer() {},
 		appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
-		async sendMessage(message: any, options: any) {
-			sent.push({ message, options });
+		async sendUserMessage(content: any, options: any) {
+			sent.push({ content, options });
+		},
+		async sendMessage() {
+			throw new Error("reminders must not be sent as custom messages");
 		},
 	};
 	const ctx = { hasUI: false, sessionManager: { getEntries: () => entries }, ui: {} };
@@ -118,10 +121,8 @@ test("a due reminder is delivered as a follow-up custom message that starts a tu
 	await new Promise((resolve) => setImmediate(resolve));
 
 	assert.equal(sent.length, 1);
-	assert.equal(sent[0].message.customType, "session-reminder");
-	assert.match(sent[0].message.content, /Check CI/);
-	assert.deepEqual(sent[0].options, { deliverAs: "followUp", triggerTurn: true });
-	assert.equal(sent[0].message.details.run, 1);
+	assert.match(sent[0].content, /^\[session-reminder \w+, run 1\]\nCheck CI$/);
+	assert.deepEqual(sent[0].options, { deliverAs: "followUp" });
 	const last = entries.filter((e) => e.customType === "session-reminders-state").at(-1);
 	assert.equal(last.data.reminders[0].active, false);
 	await handlers.get("session_shutdown")?.({}, ctx);

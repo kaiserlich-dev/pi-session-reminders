@@ -5,7 +5,7 @@ Session-bound one-shot and recurring reminders for [Pi](https://pi.dev). Ask Pi 
 ## Install
 
 ```bash
-pi install git:github.com/kaiserlich-dev/pi-session-reminders@v1.1.0
+pi install git:github.com/kaiserlich-dev/pi-session-reminders@v1.1.1
 ```
 
 Then restart Pi or run `/reload`.
@@ -64,7 +64,6 @@ While reminders are active, Pi shows:
 
 - a footer status with the number of reminders and the time until the next one;
 - a widget above the editor with the next three reminders, counting down;
-- each fired reminder as a `⏱ Reminder` card with its run number and next run time;
 - `/reminders` as a card listing every active reminder with its next run time;
 - tab completion for `/remind` schedules and for `/remind-cancel` reminder ids.
 
